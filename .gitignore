@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+temp/
+shows/
+.env
+*.ogg
+testar_chave.py
+CONTEXTO.md

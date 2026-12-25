@@ -1,0 +1,214 @@
+from datetime import date, datetime, timedelta
+import json
+import os
+import shutil
+import requests
+from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel
+
+app = FastAPI(title="API do Assistente de Shows")
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+SHOWS_DIR = "shows"
+os.makedirs("temp", exist_ok=True)
+os.makedirs(SHOWS_DIR, exist_ok=True)
+
+# Chave configurada via variavel de ambiente (ex.: no painel do Render)
+GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "")
+GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
+GROQ_WHISPER_URL = "https://api.groq.com/openai/v1/audio/transcriptions"
+
+
+class Mensagem(BaseModel):
+    texto: str
+
+
+def limpar(texto):
+    for c in '\\/:*?"<>| ':
+        texto = texto.replace(c, "_")
+    return texto
+
+
+def analisar_com_ia(texto):
+    if not GROQ_API_KEY:
+        raise HTTPException(status_code=500, detail="GROQ_API_KEY não configurada no servidor.")
+    prompt = (
+        "Voce analisa mensagens de WhatsApp para um musico.\n"
+        "Regras de topico:\n"
+        "- PROPOSTA_SHOW: convite ou conversa sobre tocar/show com data, local ou pagamento.\n"
+        "- REPERTORIO: musicas, setlist, cifras, MP3.\n"
+        "- ASSUNTO_PESSOAL: conversa pessoal sem relacao com show.\n"
+        "- OUTRO: outros assuntos.\n\n"
+        "Exemplo:\n"
+        "Mensagem: 'E ai mano, rola tocar dia 10 do 5 as 19h no Pub Central, pago 500 de cache?'\n"
+        'JSON: {"topico": "PROPOSTA_SHOW", "dia": 10, "mes": 5, "horario": "19:00", "local": "Pub Central", "valor_cache": 500}\n\n'
+        "Extraia APENAS em JSON valido (use 'PENDENTE' se faltar):\n"
+        f"Mensagem: {texto}"
+    )
+
+    resp = requests.post(
+        GROQ_URL,
+        headers={
+            "Authorization": f"Bearer {GROQ_API_KEY}",
+            "Content-Type": "application/json",
+        },
+        json={
+            "model": "openai/gpt-oss-20b",
+            "messages": [{"role": "user", "content": prompt}],
+            "temperature": 0,
+            "response_format": {"type": "json_object"},
+        },
+        timeout=30,
+    )
+    dados = resp.json()
+    if resp.status_code != 200 or "choices" not in dados:
+        print(f"Erro Groq ({resp.status_code}): {resp.text}")
+        raise HTTPException(status_code=502, detail=f"Erro Groq ({resp.status_code}): {resp.text}")
+
+    ficha = json.loads(dados["choices"][0]["message"]["content"])
+
+    # Calcula a data completa
+    data_texto = "PENDENTE"
+    inicio_evento = None
+    try:
+        dia = int(ficha.get("dia"))
+        mes = int(ficha.get("mes"))
+        hoje = date.today()
+        ano = hoje.year + 1 if (mes, dia) < (hoje.month, hoje.day) else hoje.year
+        data_texto = f"{ano}-{mes:02d}-{dia:02d}"
+        horario = str(ficha.get("horario") or "20:00")
+        partes = horario.split(":")
+        hora = int(partes[0]) if len(partes) == 2 else 20
+        minuto = int(partes[1]) if len(partes) == 2 else 0
+        inicio_evento = datetime(ano, mes, dia, hora, minuto)
+    except (TypeError, ValueError):
+        pass
+
+    ficha["data"] = data_texto
+
+    # Organiza pasta e arquivos se for proposta de show
+    if ficha.get("topico") == "PROPOSTA_SHOW":
+        local_show = str(ficha.get("local") or "Sem_Local")
+        pasta = os.path.join(SHOWS_DIR, f"{data_texto}_{limpar(local_show)}")
+        os.makedirs(pasta, exist_ok=True)
+
+        with open(os.path.join(pasta, "detalhes.txt"), "w", encoding="utf-8") as f:
+            f.write(f"Data: {data_texto}\n")
+            f.write(f"Horario: {ficha.get('horario')}\n")
+            f.write(f"Local: {local_show}\n")
+            f.write(f"Cache: {ficha.get('valor_cache')}\n\n")
+            f.write(f"Texto:\n{texto}\n")
+
+        if inicio_evento:
+            fim_evento = inicio_evento + timedelta(hours=2)
+            ics = (
+                "BEGIN:VCALENDAR\nVERSION:2.0\nPRODID:-//Assistente Shows//PT-BR\nBEGIN:VEVENT\n"
+                f"UID:{data_texto}-{limpar(local_show)}@assistente\n"
+                f"DTSTAMP:{datetime.now().strftime('%Y%m%dT%H%M%S')}\n"
+                f"DTSTART:{inicio_evento.strftime('%Y%m%dT%H%M%S')}\n"
+                f"DTEND:{fim_evento.strftime('%Y%m%dT%H%M%S')}\n"
+                f"SUMMARY:Show - {local_show} (Cache: {ficha.get('valor_cache')})\n"
+                f"LOCATION:{local_show}\nDESCRIPTION:{texto}\n"
+                "BEGIN:VALARM\nTRIGGER:-P1D\nACTION:DISPLAY\n"
+                "DESCRIPTION:Lembrete de show amanha!\nEND:VALARM\nEND:VEVENT\nEND:VCALENDAR\n"
+            )
+            caminho_ics = os.path.join(pasta, "evento.ics")
+            with open(caminho_ics, "w", encoding="utf-8") as f:
+                f.write(ics)
+            ficha["ics"] = caminho_ics
+
+        ficha["pasta"] = pasta
+
+    return ficha
+
+
+def ler_detalhes(pasta):
+    caminho = os.path.join(pasta, "detalhes.txt")
+    if not os.path.exists(caminho):
+        return {}
+    dados = {}
+    with open(caminho, encoding="utf-8") as f:
+        for linha in f:
+            if ":" in linha:
+                chave, _, valor = linha.partition(":")
+                dados[chave.strip().lower()] = valor.strip()
+    return dados
+
+
+# --- ENDPOINTS ---
+
+@app.get("/shows")
+def listar_shows():
+    resultado = []
+    if not os.path.exists(SHOWS_DIR):
+        return resultado
+    for nome_pasta in sorted(os.listdir(SHOWS_DIR), reverse=True):
+        caminho = os.path.join(SHOWS_DIR, nome_pasta)
+        if os.path.isdir(caminho):
+            detalhes = ler_detalhes(caminho)
+            resultado.append({
+                "id": nome_pasta,
+                "data": detalhes.get("data", "PENDENTE"),
+                "horario": detalhes.get("horario", "PENDENTE"),
+                "local": detalhes.get("local", "PENDENTE"),
+                "cache": detalhes.get("cache", "PENDENTE"),
+                "tem_ics": os.path.exists(os.path.join(caminho, "evento.ics")),
+            })
+    return resultado
+
+
+@app.get("/shows/{show_id}")
+def detalhe_show(show_id: str):
+    caminho = os.path.join(SHOWS_DIR, show_id)
+    if not os.path.isdir(caminho):
+        return {"erro": "Show não encontrado"}
+    detalhes = ler_detalhes(caminho)
+    detalhes["id"] = show_id
+    detalhes["tem_ics"] = os.path.exists(os.path.join(caminho, "evento.ics"))
+    return detalhes
+
+
+@app.post("/analisar")
+def analisar_texto(item: Mensagem):
+    return analisar_com_ia(item.texto)
+
+
+@app.post("/analisar-audio")
+def analisar_audio(arquivo: UploadFile = File(...)):
+    caminho_temp = os.path.join("temp", os.path.basename(arquivo.filename or "audio.ogg"))
+    with open(caminho_temp, "wb") as f:
+        shutil.copyfileobj(arquivo.file, f)
+
+    # Transcreve com Whisper do Groq
+    with open(caminho_temp, "rb") as f:
+        resp = requests.post(
+            GROQ_WHISPER_URL,
+            headers={"Authorization": f"Bearer {GROQ_API_KEY}"},
+            files={"file": (os.path.basename(caminho_temp), f, "audio/ogg")},
+            data={"model": "whisper-large-v3-turbo", "language": "pt"},
+            timeout=60,
+        )
+
+    if resp.status_code != 200:
+        print(f"Erro Groq Whisper ({resp.status_code}): {resp.text}")
+        raise HTTPException(status_code=502, detail=f"Erro Groq Whisper ({resp.status_code}): {resp.text}")
+
+    texto = resp.json().get("text", "")
+    if not texto:
+        return {"erro": "Não foi possível transcrever o áudio."}
+
+    ficha = analisar_com_ia(texto)
+    ficha["transcricao"] = texto
+    return ficha
+
+
+@app.get("/ping")
+def ping():
+    return {"status": "ok"}
