@@ -47,9 +47,9 @@ def analisar_com_ia(texto):
         "- ASSUNTO_PESSOAL: conversa pessoal sem relacao com show.\n"
         "- OUTRO: outros assuntos.\n\n"
         "Exemplo:\n"
-        "Mensagem: 'E ai mano, rola tocar dia 10 do 5 as 19h no Pub Central, pago 500 de cache?'\n"
-        'JSON: {"topico": "PROPOSTA_SHOW", "dia": 10, "mes": 5, "horario": "19:00", "local": "Pub Central", "valor_cache": 500}\n\n'
-        "Extraia APENAS em JSON valido (use 'PENDENTE' se faltar):\n"
+        "Mensagem: 'E ai mano, aqui e o Joao do Pub Central, rola tocar dia 10 do 5 as 19h, pago 500 de cache?'\n"
+        'JSON: {"topico": "PROPOSTA_SHOW", "dia": 10, "mes": 5, "horario": "19:00", "local": "Pub Central", "valor_cache": 500, "contratante": "Joao"}\n\n'
+        "Extraia APENAS em JSON valido (use 'PENDENTE' se faltar algum campo, inclusive contratante):\n"
         f"Mensagem: {texto}"
     )
 
