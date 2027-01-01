@@ -2,9 +2,11 @@ from datetime import date, datetime, timedelta
 import json
 import os
 import shutil
+import uuid
 import requests
 from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import HTMLResponse
 from pydantic import BaseModel
 
 app = FastAPI(title="API do Assistente de Shows")
@@ -212,3 +214,249 @@ def analisar_audio(arquivo: UploadFile = File(...)):
 @app.get("/ping")
 def ping():
     return {"status": "ok"}
+
+
+# --- PAGINA DE VENDAS & BOT DA PRODUCAO ---
+
+CONFIG_FILE = "config_vendas.json"
+LEADS_FILE = "leads_vendas.json"
+
+CONFIG_PADRAO = {
+    "nome_artista": "Seu Nome / Banda",
+    "nome_produtora": "Camila (Produção)",
+    "cidade_base": "Sua Cidade",
+    "bio": "Música ao vivo com repertório personalizado para bares, casamentos e eventos.",
+    "cache_voz_violao": 500,
+    "cache_duo": 900,
+    "cache_banda": 1800,
+    "adicional_som": 300,
+    "regra_sinal": "30% na reserva e 70% no dia do evento",
+}
+
+
+def carregar_config():
+    if os.path.exists(CONFIG_FILE):
+        try:
+            with open(CONFIG_FILE, encoding="utf-8") as f:
+                dados = json.load(f)
+                return {**CONFIG_PADRAO, **dados}
+        except Exception:
+            pass
+    return dict(CONFIG_PADRAO)
+
+
+def salvar_config(dados: dict):
+    atual = carregar_config()
+    atual.update(dados)
+    with open(CONFIG_FILE, "w", encoding="utf-8") as f:
+        json.dump(atual, f, ensure_ascii=False, indent=2)
+    return atual
+
+
+def carregar_leads():
+    if os.path.exists(LEADS_FILE):
+        try:
+            with open(LEADS_FILE, encoding="utf-8") as f:
+                return json.load(f)
+        except Exception:
+            pass
+    return []
+
+
+def salvar_leads(leads: list):
+    with open(LEADS_FILE, "w", encoding="utf-8") as f:
+        json.dump(leads, f, ensure_ascii=False, indent=2)
+
+
+class ConfigVendas(BaseModel):
+    nome_artista: str = "Seu Nome / Banda"
+    nome_produtora: str = "Camila (Produção)"
+    cidade_base: str = "Sua Cidade"
+    bio: str = "Música ao vivo com repertório personalizado para bares, casamentos e eventos."
+    cache_voz_violao: float = 500
+    cache_duo: float = 900
+    cache_banda: float = 1800
+    adicional_som: float = 300
+    regra_sinal: str = "30% na reserva e 70% no dia do evento"
+
+
+class ChatOrcamento(BaseModel):
+    historico: list[dict] = []
+    mensagem: str
+
+
+@app.get("/config")
+def obter_config():
+    return carregar_config()
+
+
+@app.post("/config")
+def atualizar_config(item: ConfigVendas):
+    return salvar_config(item.model_dump())
+
+
+@app.get("/leads")
+def listar_leads():
+    return carregar_leads()
+
+
+@app.post("/leads/{lead_id}/consumir")
+def consumir_lead(lead_id: str):
+    leads = carregar_leads()
+    restantes = [l for l in leads if l.get("id") != lead_id]
+    salvar_leads(restantes)
+    return {"ok": True}
+
+
+@app.post("/chat-orcamento")
+def chat_orcamento(item: ChatOrcamento):
+    if not GROQ_API_KEY:
+        raise HTTPException(status_code=500, detail="GROQ_API_KEY não configurada.")
+    cfg = carregar_config()
+    hoje_str = date.today().strftime("%Y-%m-%d")
+    system_prompt = (
+        f"Voce e {cfg['nome_produtora']}, da producao executiva/booking de {cfg['nome_artista']} (base em {cfg['cidade_base']}).\n"
+        f"Hoje e {hoje_str}. Responda sempre em portugues do Brasil, de forma simpatica, profissional e objetiva (maximo 3 frases por resposta).\n\n"
+        "TABELA DE PRECOS DA PRODUCAO:\n"
+        f"- Voz e Violao: R$ {cfg['cache_voz_violao']}\n"
+        f"- Duo: R$ {cfg['cache_duo']}\n"
+        f"- Banda Completa: R$ {cfg['cache_banda']}\n"
+        f"- Adicional de som proprio (se o local nao tiver PA): + R$ {cfg['adicional_som']}\n"
+        f"- Regra de pagamento: {cfg['regra_sinal']}\n\n"
+        "ROTEIRO DE ATENDIMENTO (1 etapa por vez, sem interrogatorio longo):\n"
+        "1) Cumprimente como producao e pergunte a DATA e a CIDADE/LOCAL do evento.\n"
+        "2) Depois pergunte o FORMATO desejado (Voz e Violao, Duo ou Banda) e se o local ja possui SOM.\n"
+        "3) Apresente o orcamento somando formato + som (se precisar) + regra de sinal, e peca NOME COMPLETO e WHATSAPP para deixar uma pre-reserva de 24h.\n"
+        "BLINDAGEM DE DESCONTO: Se pedirem desconto, diga com elegancia que essa ja e a tabela comercial da producao, mas que voce pode registrar a proposta como 'Em negociacao' para o artista avaliar.\n\n"
+        "IMPORTANTE: Responda APENAS em JSON valido neste formato:\n"
+        '{"resposta": "sua mensagem para o cliente", "lead": null}\n'
+        "Quando o cliente ja tiver informado DATA, LOCAL/CIDADE, NOME e WHATSAPP (ou confirmado interesse na pre-reserva com esses dados), preencha 'lead' assim:\n"
+        '{"resposta": "...", "lead": {"contratante": "Nome", "telefone_contato": "WhatsApp", "data": "YYYY-MM-DD", "horario": "20:00", "local": "Local/Cidade", "valor_cache": 500, "formato": "Voz e Violao"}}'
+    )
+
+    mensagens = [{"role": "system", "content": system_prompt}]
+    for m in item.historico[-10:]:
+        role = m.get("role", "user")
+        content = m.get("content", "")
+        if role in ("user", "assistant") and content:
+            mensagens.append({"role": role, "content": content})
+    mensagens.append({"role": "user", "content": item.mensagem})
+
+    resp = requests.post(
+        GROQ_URL,
+        headers={
+            "Authorization": f"Bearer {GROQ_API_KEY}",
+            "Content-Type": "application/json",
+        },
+        json={
+            "model": "openai/gpt-oss-20b",
+            "messages": mensagens,
+            "temperature": 0.3,
+            "response_format": {"type": "json_object"},
+        },
+        timeout=30,
+    )
+    dados = resp.json()
+    if resp.status_code != 200 or "choices" not in dados:
+        raise HTTPException(status_code=502, detail=f"Erro Groq: {resp.text}")
+
+    resultado = json.loads(dados["choices"][0]["message"]["content"])
+    lead = resultado.get("lead")
+    if isinstance(lead, dict) and lead.get("contratante") and lead.get("local"):
+        lead["id"] = str(uuid.uuid4())[:8]
+        lead["criado_em"] = datetime.now().isoformat()
+        leads = carregar_leads()
+        leads.append(lead)
+        salvar_leads(leads)
+
+    return resultado
+
+
+@app.get("/orcamento", response_class=HTMLResponse)
+def pagina_orcamento():
+    cfg = carregar_config()
+    nome_artista = cfg["nome_artista"]
+    nome_produtora = cfg["nome_produtora"]
+    bio = cfg["bio"]
+    cidade = cfg["cidade_base"]
+    html = f"""<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Orçamento — {nome_artista}</title>
+  <style>
+    * {{ box-sizing: border-box; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; }}
+    body {{ margin: 0; background: #0f0a1a; color: #f3f0fa; display: flex; justify-content: center; min-height: 100vh; }}
+    .container {{ width: 100%; max-width: 520px; display: flex; flex-direction: column; height: 100vh; background: #181126; }}
+    .header {{ padding: 18px 20px; background: linear-gradient(135deg, #6a0dad, #4b0082); }}
+    .header h1 {{ margin: 0; font-size: 20px; }}
+    .header p {{ margin: 4px 0 0; font-size: 13px; opacity: 0.9; }}
+    .chat {{ flex: 1; overflow-y: auto; padding: 16px; display: flex; flex-direction: column; gap: 10px; }}
+    .msg {{ max-width: 82%; padding: 10px 14px; border-radius: 14px; font-size: 14px; line-height: 1.4; white-space: pre-wrap; }}
+    .bot {{ align-self: flex-start; background: #261c3a; border-bottom-left-radius: 4px; }}
+    .user {{ align-self: flex-end; background: #6a0dad; border-bottom-right-radius: 4px; }}
+    .input-area {{ display: flex; gap: 8px; padding: 12px; background: #120c1d; border-top: 1px solid #2d2145; }}
+    input {{ flex: 1; padding: 12px; border-radius: 24px; border: 1px solid #3c2c5c; background: #1e1630; color: #fff; font-size: 14px; outline: none; }}
+    button {{ padding: 0 18px; border-radius: 24px; border: none; background: #8a2be2; color: #fff; font-weight: bold; cursor: pointer; }}
+    button:disabled {{ opacity: 0.5; }}
+  </style>
+</head>
+<body>
+  <div class="container">
+    <div class="header">
+      <h1>🎸 {nome_artista}</h1>
+      <p>{bio} • {cidade}</p>
+    </div>
+    <div class="chat" id="chat">
+      <div class="msg bot">Olá! Aqui é {nome_produtora}, da produção de {nome_artista}. Tudo bem? 😊\nPara eu consultar a agenda e montar seu orçamento, qual é a data e a cidade/local do evento?</div>
+    </div>
+    <form class="input-area" id="form">
+      <input id="msg" placeholder="Digite sua mensagem..." autocomplete="off" required />
+      <button id="btn" type="submit">Enviar</button>
+    </form>
+  </div>
+  <script>
+    const chat = document.getElementById('chat');
+    const form = document.getElementById('form');
+    const input = document.getElementById('msg');
+    const btn = document.getElementById('btn');
+    const historico = [];
+
+    function addMsg(texto, tipo) {{
+      const div = document.createElement('div');
+      div.className = 'msg ' + tipo;
+      div.textContent = texto;
+      chat.appendChild(div);
+      chat.scrollTop = chat.scrollHeight;
+    }}
+
+    form.addEventListener('submit', async (e) => {{
+      e.preventDefault();
+      const texto = input.value.trim();
+      if (!texto) return;
+      input.value = '';
+      addMsg(texto, 'user');
+      btn.disabled = true;
+      try {{
+        const resp = await fetch('/chat-orcamento', {{
+          method: 'POST',
+          headers: {{ 'Content-Type': 'application/json' }},
+          body: JSON.stringify({{ historico, mensagem: texto }})
+        }});
+        const dados = await resp.json();
+        const resposta = dados.resposta || 'Desculpe, não consegui processar agora.';
+        historico.push({{ role: 'user', content: texto }});
+        historico.push({{ role: 'assistant', content: resposta }});
+        addMsg(resposta, 'bot');
+      }} catch (err) {{
+        addMsg('Erro de conexão. Tente novamente em instantes.', 'bot');
+      }}
+      btn.disabled = false;
+      input.focus();
+    }});
+  </script>
+</body>
+</html>"""
+    return HTMLResponse(content=html)
+
