@@ -272,7 +272,7 @@ CONFIG_PADRAO = {
 }
 
 
-def carregar_config():
+def _carregar_raiz_config():
     if _supabase_ativo():
         try:
             r = requests.get(
@@ -281,40 +281,55 @@ def carregar_config():
                 timeout=10,
             )
             if r.status_code == 200 and r.json():
-                dados = r.json()[0].get("dados") or {}
-                return {**CONFIG_PADRAO, **dados}
+                return r.json()[0].get("dados") or {}
         except Exception:
             pass
     if os.path.exists(CONFIG_FILE):
         try:
             with open(CONFIG_FILE, encoding="utf-8") as f:
-                dados = json.load(f)
-                return {**CONFIG_PADRAO, **dados}
+                return json.load(f)
         except Exception:
             pass
+    return {}
+
+
+def carregar_config(user_id: str = "default"):
+    raiz = _carregar_raiz_config()
+    usuarios = raiz.get("usuarios")
+    if isinstance(usuarios, dict) and user_id in usuarios:
+        return {**CONFIG_PADRAO, **usuarios[user_id]}
+    if user_id == "default":
+        return {**CONFIG_PADRAO, **{k: v for k, v in raiz.items() if k != "usuarios"}}
     return dict(CONFIG_PADRAO)
 
 
-def salvar_config(dados: dict):
-    atual = carregar_config()
+def salvar_config(dados: dict, user_id: str = "default"):
+    raiz = _carregar_raiz_config()
+    usuarios = raiz.get("usuarios")
+    if not isinstance(usuarios, dict):
+        usuarios = {}
+    atual = carregar_config(user_id)
     atual.update(dados)
+    usuarios[user_id] = atual
+    raiz["usuarios"] = usuarios
     if _supabase_ativo():
         try:
             headers = {**_supabase_headers(), "Prefer": "resolution=merge-duplicates"}
             requests.post(
                 f"{SUPABASE_URL}/rest/v1/config_vendas",
                 headers=headers,
-                json={"id": 1, "dados": atual},
+                json={"id": 1, "dados": raiz},
                 timeout=10,
             )
         except Exception:
             pass
     with open(CONFIG_FILE, "w", encoding="utf-8") as f:
-        json.dump(atual, f, ensure_ascii=False, indent=2)
+        json.dump(raiz, f, ensure_ascii=False, indent=2)
     return atual
 
 
-def carregar_leads():
+def carregar_leads(user_id: str | None = None):
+    todos = []
     if _supabase_ativo():
         try:
             r = requests.get(
@@ -323,16 +338,18 @@ def carregar_leads():
                 timeout=10,
             )
             if r.status_code == 200:
-                return [{"id": row["id"], **(row.get("dados") or {})} for row in r.json()]
+                todos = [{"id": row["id"], **(row.get("dados") or {})} for row in r.json()]
         except Exception:
             pass
-    if os.path.exists(LEADS_FILE):
+    if not todos and os.path.exists(LEADS_FILE):
         try:
             with open(LEADS_FILE, encoding="utf-8") as f:
-                return json.load(f)
+                todos = json.load(f)
         except Exception:
             pass
-    return []
+    if user_id:
+        return [l for l in todos if l.get("user_id", "default") == user_id]
+    return todos
 
 
 def adicionar_lead(lead: dict):
@@ -376,6 +393,7 @@ def remover_lead(lead_id: str):
 
 
 class ConfigVendas(BaseModel):
+    user_id: str = "default"
     nome_artista: str = "Seu Nome / Banda"
     nome_produtora: str = "Camila (Produção)"
     cidade_base: str = "Sua Cidade"
@@ -393,18 +411,20 @@ class ChatOrcamento(BaseModel):
 
 
 @app.get("/config")
-def obter_config():
-    return carregar_config()
+def obter_config(user_id: str = "default"):
+    return carregar_config(user_id)
 
 
 @app.post("/config")
 def atualizar_config(item: ConfigVendas):
-    return salvar_config(item.model_dump())
+    dados = item.model_dump()
+    uid = dados.pop("user_id", "default") or "default"
+    return salvar_config(dados, uid)
 
 
 @app.get("/leads")
-def listar_leads():
-    return carregar_leads()
+def listar_leads(user_id: str = "default"):
+    return carregar_leads(user_id)
 
 
 @app.post("/leads/{lead_id}/consumir")
@@ -414,10 +434,11 @@ def consumir_lead(lead_id: str):
 
 
 @app.post("/chat-orcamento")
-def chat_orcamento(item: ChatOrcamento):
+@app.post("/chat-orcamento/{user_id}")
+def chat_orcamento(item: ChatOrcamento, user_id: str = "default"):
     if not GROQ_API_KEY:
         raise HTTPException(status_code=500, detail="GROQ_API_KEY não configurada.")
-    cfg = carregar_config()
+    cfg = carregar_config(user_id)
     hoje_str = date.today().strftime("%Y-%m-%d")
     system_prompt = (
         f"Voce e {cfg['nome_produtora']}, da producao executiva/booking de {cfg['nome_artista']} (base em {cfg['cidade_base']}).\n"
@@ -469,6 +490,7 @@ def chat_orcamento(item: ChatOrcamento):
     lead = resultado.get("lead")
     if isinstance(lead, dict) and lead.get("contratante") and lead.get("local"):
         lead["id"] = str(uuid.uuid4())[:8]
+        lead["user_id"] = user_id
         lead["criado_em"] = datetime.now().isoformat()
         adicionar_lead(lead)
 
@@ -476,8 +498,9 @@ def chat_orcamento(item: ChatOrcamento):
 
 
 @app.get("/orcamento", response_class=HTMLResponse)
-def pagina_orcamento():
-    cfg = carregar_config()
+@app.get("/orcamento/{user_id}", response_class=HTMLResponse)
+def pagina_orcamento(user_id: str = "default"):
+    cfg = carregar_config(user_id)
     nome_artista = cfg["nome_artista"]
     nome_produtora = cfg["nome_produtora"]
     bio = cfg["bio"]
@@ -542,7 +565,7 @@ def pagina_orcamento():
       addMsg(texto, 'user');
       btn.disabled = true;
       try {{
-        const resp = await fetch('/chat-orcamento', {{
+        const resp = await fetch('/chat-orcamento/{user_id}', {{
           method: 'POST',
           headers: {{ 'Content-Type': 'application/json' }},
           body: JSON.stringify({{ historico, mensagem: texto }})
