@@ -220,6 +220,20 @@ def ping():
 
 CONFIG_FILE = "config_vendas.json"
 LEADS_FILE = "leads_vendas.json"
+SUPABASE_URL = os.environ.get("SUPABASE_URL", "").rstrip("/")
+SUPABASE_KEY = os.environ.get("SUPABASE_KEY", "")
+
+
+def _supabase_headers():
+    return {
+        "apikey": SUPABASE_KEY,
+        "Authorization": f"Bearer {SUPABASE_KEY}",
+        "Content-Type": "application/json",
+    }
+
+
+def _supabase_ativo():
+    return bool(SUPABASE_URL and SUPABASE_KEY)
 
 CONFIG_PADRAO = {
     "nome_artista": "Seu Nome / Banda",
@@ -235,6 +249,18 @@ CONFIG_PADRAO = {
 
 
 def carregar_config():
+    if _supabase_ativo():
+        try:
+            r = requests.get(
+                f"{SUPABASE_URL}/rest/v1/config_vendas?id=eq.1&select=dados",
+                headers=_supabase_headers(),
+                timeout=10,
+            )
+            if r.status_code == 200 and r.json():
+                dados = r.json()[0].get("dados") or {}
+                return {**CONFIG_PADRAO, **dados}
+        except Exception:
+            pass
     if os.path.exists(CONFIG_FILE):
         try:
             with open(CONFIG_FILE, encoding="utf-8") as f:
@@ -248,12 +274,34 @@ def carregar_config():
 def salvar_config(dados: dict):
     atual = carregar_config()
     atual.update(dados)
+    if _supabase_ativo():
+        try:
+            headers = {**_supabase_headers(), "Prefer": "resolution=merge-duplicates"}
+            requests.post(
+                f"{SUPABASE_URL}/rest/v1/config_vendas",
+                headers=headers,
+                json={"id": 1, "dados": atual},
+                timeout=10,
+            )
+        except Exception:
+            pass
     with open(CONFIG_FILE, "w", encoding="utf-8") as f:
         json.dump(atual, f, ensure_ascii=False, indent=2)
     return atual
 
 
 def carregar_leads():
+    if _supabase_ativo():
+        try:
+            r = requests.get(
+                f"{SUPABASE_URL}/rest/v1/leads_vendas?select=id,dados&order=criado_em.asc",
+                headers=_supabase_headers(),
+                timeout=10,
+            )
+            if r.status_code == 200:
+                return [{"id": row["id"], **(row.get("dados") or {})} for row in r.json()]
+        except Exception:
+            pass
     if os.path.exists(LEADS_FILE):
         try:
             with open(LEADS_FILE, encoding="utf-8") as f:
@@ -263,9 +311,44 @@ def carregar_leads():
     return []
 
 
-def salvar_leads(leads: list):
+def adicionar_lead(lead: dict):
+    if _supabase_ativo():
+        try:
+            r = requests.post(
+                f"{SUPABASE_URL}/rest/v1/leads_vendas",
+                headers=_supabase_headers(),
+                json={"id": lead["id"], "dados": lead},
+                timeout=10,
+            )
+            if r.status_code in (200, 201):
+                return
+        except Exception:
+            pass
+    leads = carregar_leads()
+    leads.append(lead)
     with open(LEADS_FILE, "w", encoding="utf-8") as f:
         json.dump(leads, f, ensure_ascii=False, indent=2)
+
+
+def remover_lead(lead_id: str):
+    if _supabase_ativo():
+        try:
+            requests.delete(
+                f"{SUPABASE_URL}/rest/v1/leads_vendas?id=eq.{lead_id}",
+                headers=_supabase_headers(),
+                timeout=10,
+            )
+        except Exception:
+            pass
+    if os.path.exists(LEADS_FILE):
+        try:
+            with open(LEADS_FILE, encoding="utf-8") as f:
+                leads = json.load(f)
+            restantes = [l for l in leads if l.get("id") != lead_id]
+            with open(LEADS_FILE, "w", encoding="utf-8") as f:
+                json.dump(restantes, f, ensure_ascii=False, indent=2)
+        except Exception:
+            pass
 
 
 class ConfigVendas(BaseModel):
@@ -302,9 +385,7 @@ def listar_leads():
 
 @app.post("/leads/{lead_id}/consumir")
 def consumir_lead(lead_id: str):
-    leads = carregar_leads()
-    restantes = [l for l in leads if l.get("id") != lead_id]
-    salvar_leads(restantes)
+    remover_lead(lead_id)
     return {"ok": True}
 
 
@@ -365,9 +446,7 @@ def chat_orcamento(item: ChatOrcamento):
     if isinstance(lead, dict) and lead.get("contratante") and lead.get("local"):
         lead["id"] = str(uuid.uuid4())[:8]
         lead["criado_em"] = datetime.now().isoformat()
-        leads = carregar_leads()
-        leads.append(lead)
-        salvar_leads(leads)
+        adicionar_lead(lead)
 
     return resultado
 
