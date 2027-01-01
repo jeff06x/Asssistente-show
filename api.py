@@ -4,7 +4,7 @@ import os
 import shutil
 import uuid
 import requests
-from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel
@@ -30,6 +30,7 @@ GROQ_WHISPER_URL = "https://api.groq.com/openai/v1/audio/transcriptions"
 
 class Mensagem(BaseModel):
     texto: str
+    perfil: str = "gestor"
 
 
 def limpar(texto):
@@ -38,22 +39,45 @@ def limpar(texto):
     return texto
 
 
-def analisar_com_ia(texto):
+def analisar_com_ia(texto, perfil="gestor"):
     if not GROQ_API_KEY:
         raise HTTPException(status_code=500, detail="GROQ_API_KEY não configurada no servidor.")
-    prompt = (
-        "Voce analisa mensagens de WhatsApp para um musico.\n"
-        "Regras de topico:\n"
-        "- PROPOSTA_SHOW: convite ou conversa sobre tocar/show com data, local ou pagamento.\n"
-        "- REPERTORIO: musicas, setlist, cifras, MP3.\n"
-        "- ASSUNTO_PESSOAL: conversa pessoal sem relacao com show.\n"
-        "- OUTRO: outros assuntos.\n\n"
-        "Exemplo:\n"
-        "Mensagem: 'E ai mano, aqui e o Joao do Pub Central, rola tocar dia 10 do 5 as 19h, pago 500 de cache?'\n"
-        'JSON: {"topico": "PROPOSTA_SHOW", "dia": 10, "mes": 5, "horario": "19:00", "local": "Pub Central", "valor_cache": 500, "contratante": "Joao"}\n\n'
-        "Extraia APENAS em JSON valido (use 'PENDENTE' se faltar algum campo, inclusive contratante):\n"
-        f"Mensagem: {texto}"
+    regra_status = (
+        "Regra de status:\n"
+        "- 'Confirmado': se a mensagem der certeza de que o show/trabalho esta fechado (ex: 'ta fechado', 'confirmado', 'pode marcar', 'certo pro dia X').\n"
+        "- 'A confirmar': se ainda for convite, orcamento ou sondagem de disponibilidade.\n\n"
     )
+    if perfil == "musico":
+        prompt = (
+            "Voce analisa mensagens de WhatsApp para um musico contratado/freelancer.\n"
+            "Foque apenas no trabalho de palco: data, horario, local, cache do musico e detalhes tecnicos (passagem de som, dress code). Nao precisa extrair dados de contrato ou contratante.\n"
+            "Regras de topico:\n"
+            "- PROPOSTA_SHOW: convite ou confirmacao de trabalho/show.\n"
+            "- REPERTORIO: musicas, setlist, cifras, MP3.\n"
+            "- ASSUNTO_PESSOAL: conversa pessoal sem relacao com show.\n"
+            "- OUTRO: outros assuntos.\n\n"
+            + regra_status +
+            "Exemplo:\n"
+            "Mensagem: 'Fala irmao, ta fechado pro dia 10/05 no Pub Central as 21h, passagem as 19h, roupa preta, cache 400'\n"
+            'JSON: {"topico": "PROPOSTA_SHOW", "status": "Confirmado", "dia": 10, "mes": 5, "horario": "21:00", "horario_passagem": "19:00", "dress_code": "roupa preta", "local": "Pub Central", "valor_cache": 400}\n\n'
+            "Extraia APENAS em JSON valido (use 'PENDENTE' se faltar dado principal):\n"
+            f"Mensagem: {texto}"
+        )
+    else:
+        prompt = (
+            "Voce analisa mensagens de WhatsApp para um gestor/produtor de shows.\n"
+            "Regras de topico:\n"
+            "- PROPOSTA_SHOW: convite ou conversa sobre tocar/show com data, local ou pagamento.\n"
+            "- REPERTORIO: musicas, setlist, cifras, MP3.\n"
+            "- ASSUNTO_PESSOAL: conversa pessoal sem relacao com show.\n"
+            "- OUTRO: outros assuntos.\n\n"
+            + regra_status +
+            "Exemplo:\n"
+            "Mensagem: 'E ai mano, aqui e o Joao do Pub Central, rola tocar dia 10 do 5 as 19h, pago 500 de cache?'\n"
+            'JSON: {"topico": "PROPOSTA_SHOW", "status": "A confirmar", "dia": 10, "mes": 5, "horario": "19:00", "local": "Pub Central", "valor_cache": 500, "contratante": "Joao"}\n\n'
+            "Extraia APENAS em JSON valido (use 'PENDENTE' se faltar algum campo, inclusive contratante):\n"
+            f"Mensagem: {texto}"
+        )
 
     resp = requests.post(
         GROQ_URL,
@@ -179,11 +203,11 @@ def detalhe_show(show_id: str):
 
 @app.post("/analisar")
 def analisar_texto(item: Mensagem):
-    return analisar_com_ia(item.texto)
+    return analisar_com_ia(item.texto, item.perfil)
 
 
 @app.post("/analisar-audio")
-def analisar_audio(arquivo: UploadFile = File(...)):
+def analisar_audio(arquivo: UploadFile = File(...), perfil: str = Form("gestor")):
     caminho_temp = os.path.join("temp", os.path.basename(arquivo.filename or "audio.ogg"))
     with open(caminho_temp, "wb") as f:
         shutil.copyfileobj(arquivo.file, f)
@@ -206,7 +230,7 @@ def analisar_audio(arquivo: UploadFile = File(...)):
     if not texto:
         return {"erro": "Não foi possível transcrever o áudio."}
 
-    ficha = analisar_com_ia(texto)
+    ficha = analisar_com_ia(texto, perfil)
     ficha["transcricao"] = texto
     return ficha
 
@@ -411,8 +435,8 @@ def chat_orcamento(item: ChatOrcamento):
         "BLINDAGEM DE DESCONTO: Se pedirem desconto, diga com elegancia que essa ja e a tabela comercial da producao, mas que voce pode registrar a proposta como 'Em negociacao' para o artista avaliar.\n\n"
         "IMPORTANTE: Responda APENAS em JSON valido neste formato:\n"
         '{"resposta": "sua mensagem para o cliente", "lead": null}\n'
-        "Quando o cliente ja tiver informado DATA, LOCAL/CIDADE, NOME e WHATSAPP (ou confirmado interesse na pre-reserva com esses dados), preencha 'lead' assim:\n"
-        '{"resposta": "...", "lead": {"contratante": "Nome", "telefone_contato": "WhatsApp", "data": "YYYY-MM-DD", "horario": "20:00", "local": "Local/Cidade", "valor_cache": 500, "formato": "Voz e Violao"}}'
+        "Quando o cliente ja tiver informado DATA, LOCAL/CIDADE, NOME e WHATSAPP (ou confirmado interesse na pre-reserva com esses dados), preencha 'lead' assim (use status 'Confirmado' apenas se ele der certeza absoluta de fechar na hora, senao 'A confirmar'):\n"
+        '{"resposta": "...", "lead": {"contratante": "Nome", "telefone_contato": "WhatsApp", "data": "YYYY-MM-DD", "horario": "20:00", "local": "Local/Cidade", "valor_cache": 500, "formato": "Voz e Violao", "status": "A confirmar"}}'
     )
 
     mensagens = [{"role": "system", "content": system_prompt}]
